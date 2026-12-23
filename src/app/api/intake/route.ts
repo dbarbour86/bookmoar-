@@ -3,6 +3,25 @@ import nodemailer from "nodemailer";
 
 export const dynamic = "force-dynamic";
 
+// In-memory rate limiter for founding member applications (per IP)
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const RATE_LIMIT_MAX = 5;
+const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = rateLimitMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return false;
+  }
+  if (entry.count >= RATE_LIMIT_MAX) {
+    return true;
+  }
+  entry.count += 1;
+  return false;
+}
+
 interface DeliveryAttempt {
   provider: string;
   success: boolean;
@@ -50,27 +69,142 @@ export async function POST(request: Request) {
   try {
     const payload = await request.json();
 
-    const intakeId = payload.intake_id || `BM-INTAKE-${Date.now().toString(36).toUpperCase()}`;
-    const timestamp = payload.timestamp || new Date().toISOString();
-    const identity = payload.business_identity || {};
-    const servicesConfig = payload.services_configuration || {};
-    const servicesList = servicesConfig.services || [];
-    const setup = payload.setup_and_assets || {};
-
     const targetEmail = "hello@bookmoar.com";
-    const emailSubject = `🚨 New Book Moar Intake: ${identity.business_name || "New Client"} [${intakeId}]`;
+    let intakeId = payload.intake_id || `BM-INTAKE-${Date.now().toString(36).toUpperCase()}`;
+    const timestamp = payload.timestamp || new Date().toISOString();
+    let emailSubject = "";
+    let emailBodyText = "";
+    let logBusiness = "";
+    let logOwner = "";
+    let formSubmitPayload: Record<string, string> = {};
 
-    // Format human-readable text summary for email
-    const servicesText = servicesList
-      .map(
-        (s: any, i: number) =>
-          `  ${i + 1}. ${s.service_name} | Price: ${s.price_or_deposit || "N/A"}${
-            s.duration_mins ? ` | Duration: ${s.duration_mins}m` : ""
-          }`
-      )
-      .join("\n");
+    if (payload.application_type === "founding_member") {
+      // Rate-limit check per client IP
+      const forwardedFor = request.headers.get("x-forwarded-for");
+      const clientIp = forwardedFor ? forwardedFor.split(",")[0].trim() : "unknown";
+      if (isRateLimited(clientIp)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Too many applications submitted recently. Please wait a few minutes or call (919) 351-9505.",
+          },
+          { status: 429 }
+        );
+      }
 
-    const emailBodyText = `
+      // Honeypot spam trap: silently accept without emailing if filled by a bot
+      if (typeof payload.hp_field === "string" && payload.hp_field.trim().length > 0) {
+        return NextResponse.json(
+          {
+            success: true,
+            application_id: `BM-APP-${Date.now().toString(36).toUpperCase()}`,
+            email_sent: true,
+            received_at: timestamp,
+          },
+          { status: 200 }
+        );
+      }
+
+      const clean = (val: unknown, maxLen = 200) =>
+        typeof val === "string"
+          ? val.replace(/[\x00-\x1F\x7F]+/g, " ").trim().slice(0, maxLen)
+          : "";
+      const cleanNotes = (val: unknown, maxLen = 2000) =>
+        typeof val === "string"
+          ? val.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "").trim().slice(0, maxLen)
+          : "";
+
+      const ownerName = clean(payload.owner_name, 120);
+      const businessName = clean(payload.business_name, 150);
+      const businessType = clean(payload.business_type, 120);
+      const phone = clean(payload.phone, 40);
+      const email = clean(payload.email, 160);
+      const serviceArea = clean(payload.service_area, 200);
+      const currentWebsite = clean(payload.current_website, 250);
+      const notes = cleanNotes(payload.notes, 2000);
+
+      const fieldErrors: Record<string, string> = {};
+      if (!ownerName) fieldErrors.owner_name = "Owner name is required.";
+      if (!businessName) fieldErrors.business_name = "Business name is required.";
+      if (!businessType) fieldErrors.business_type = "Type of business is required.";
+      const digitCount = phone.replace(/\D/g, "").length;
+      if (!phone || digitCount < 7) fieldErrors.phone = "Valid phone number is required.";
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        fieldErrors.email = "Valid email address is required.";
+      }
+      if (!serviceArea) fieldErrors.service_area = "Service area is required.";
+
+      if (Object.keys(fieldErrors).length > 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Please complete all required application fields.",
+            fieldErrors,
+          },
+          { status: 400 }
+        );
+      }
+
+      intakeId = `BM-FOUNDER-${Date.now().toString(36).toUpperCase()}`;
+      logBusiness = businessName;
+      logOwner = ownerName;
+      emailSubject = `Founding Member Application: ${businessName} [${intakeId}]`;
+      emailBodyText = `
+NEW BOOK MOAR FOUNDING MEMBER APPLICATION
+=========================================
+Application ID: ${intakeId}
+Timestamp: ${timestamp}
+Offer Applied For: Founding Member ($149 one-time setup, $79/month locked rate, regular $97/mo, first 5 businesses, no payment collected)
+
+[APPLICANT DETAILS]
+-----------------------------------------
+- Owner Name: ${ownerName}
+- Business Name: ${businessName}
+- Type of Business: ${businessType}
+- Phone Number: ${phone}
+- Email Address: ${email}
+- Service Area: ${serviceArea}
+- Current Website: ${currentWebsite || "None provided"}
+- Additional Notes: ${notes || "None provided"}
+=========================================
+Action: Review availability and follow up manually before sending payment link.
+`;
+      formSubmitPayload = {
+        _subject: emailSubject,
+        _template: "table",
+        application_id: intakeId,
+        offer: "Founding Member ($149 setup, $79/mo locked, first 5 businesses)",
+        owner_name: ownerName,
+        business_name: businessName,
+        type_of_business: businessType,
+        phone_number: phone,
+        email_address: email,
+        service_area: serviceArea,
+        current_website: currentWebsite || "None provided",
+        additional_notes: notes || "None provided",
+        application_summary: emailBodyText,
+      };
+    } else {
+      const identity = payload.business_identity || {};
+      const servicesConfig = payload.services_configuration || {};
+      const servicesList = servicesConfig.services || [];
+      const setup = payload.setup_and_assets || {};
+
+      logBusiness = identity.business_name;
+      logOwner = identity.owner_name;
+      emailSubject = `🚨 New Book Moar Intake: ${identity.business_name || "New Client"} [${intakeId}]`;
+
+      // Format human-readable text summary for email
+      const servicesText = servicesList
+        .map(
+          (s: any, i: number) =>
+            `  ${i + 1}. ${s.service_name} | Price: ${s.price_or_deposit || "N/A"}${
+              s.duration_mins ? ` | Duration: ${s.duration_mins}m` : ""
+            }`
+        )
+        .join("\n");
+
+      emailBodyText = `
 NEW BOOK MOAR CLIENT ONBOARDING INTAKE
 =======================================
 Intake ID: ${intakeId}
@@ -113,11 +247,42 @@ ${servicesText || "  None provided"}
 - Additional Notes or Special Requests: ${setup.notes_and_requests || "None"}
 =======================================
 `;
+      formSubmitPayload = {
+        _subject: emailSubject,
+        _template: "table",
+        intake_id: intakeId,
+        business_name: identity.business_name || "N/A",
+        owner_name: identity.owner_name || "N/A",
+        business_address: identity.business_address || "N/A",
+        public_phone: identity.public_phone || "N/A",
+        lead_alert_phone: identity.alert_phone || "N/A",
+        carrier_verification_phone: identity.verification_phone || "N/A",
+        alert_email: identity.alert_email || "N/A",
+        business_hours: identity.business_hours || servicesConfig.operating_hours || "N/A",
+        service_area: identity.service_area || "N/A",
+        jobs_wanted_more_of: identity.ideal_job || "None",
+        trade: servicesConfig.selected_trade || "N/A",
+        booking_preference: servicesConfig.booking_preference || "N/A",
+        buffer_time: servicesConfig.buffer_time || "N/A",
+        excluded_services: servicesConfig.excluded_services || "None",
+        inquiry_instructions: servicesConfig.inquiry_instructions || "None",
+        services_overview: servicesText || "None",
+        existing_website: setup.existing_website_url || "None",
+        google_business_profile: setup.gbp_link || "None",
+        gbp_admin_invite_sent: setup.gbp_admin_invite_sent ? "Yes" : "No",
+        social_links: setup.social_links || "None",
+        existing_booking_software: setup.existing_booking_software || "None",
+        domain_route: setup.domain_name || setup.domain_choice || "None",
+        hosting_cms_logins: setup.hosting_cms_logins || setup.registrar_access_notes || "None",
+        additional_notes: setup.notes_and_requests || "None",
+        intake_summary: emailBodyText,
+      };
+    }
 
     console.log("[BOOK MOAR INTAKE DISPATCH RECEIVED]", {
       intakeId,
-      business: identity.business_name,
-      owner: identity.owner_name,
+      business: logBusiness,
+      owner: logOwner,
       targetEmail,
     });
 
@@ -333,36 +498,7 @@ ${servicesText || "  None provided"}
             "User-Agent": "BookMoar-Intake-Engine/1.0",
             Referer: "https://www.bookmoar.com",
           },
-          body: JSON.stringify({
-            _subject: emailSubject,
-            _template: "table",
-            intake_id: intakeId,
-            business_name: identity.business_name || "N/A",
-            owner_name: identity.owner_name || "N/A",
-            business_address: identity.business_address || "N/A",
-            public_phone: identity.public_phone || "N/A",
-            lead_alert_phone: identity.alert_phone || "N/A",
-            carrier_verification_phone: identity.verification_phone || "N/A",
-            alert_email: identity.alert_email || "N/A",
-            business_hours: identity.business_hours || servicesConfig.operating_hours || "N/A",
-            service_area: identity.service_area || "N/A",
-            jobs_wanted_more_of: identity.ideal_job || "None",
-            trade: servicesConfig.selected_trade || "N/A",
-            booking_preference: servicesConfig.booking_preference || "N/A",
-            buffer_time: servicesConfig.buffer_time || "N/A",
-            excluded_services: servicesConfig.excluded_services || "None",
-            inquiry_instructions: servicesConfig.inquiry_instructions || "None",
-            services_overview: servicesText || "None",
-            existing_website: setup.existing_website_url || "None",
-            google_business_profile: setup.gbp_link || "None",
-            gbp_admin_invite_sent: setup.gbp_admin_invite_sent ? "Yes" : "No",
-            social_links: setup.social_links || "None",
-            existing_booking_software: setup.existing_booking_software || "None",
-            domain_route: setup.domain_name || setup.domain_choice || "None",
-            hosting_cms_logins: setup.hosting_cms_logins || setup.registrar_access_notes || "None",
-            additional_notes: setup.notes_and_requests || "None",
-            intake_summary: emailBodyText,
-          }),
+          body: JSON.stringify(formSubmitPayload),
         });
 
         const rawText = await formSubmitRes.text();
@@ -423,6 +559,20 @@ ${servicesText || "  None provided"}
     } else {
       // If all delivery options failed, return clear error diagnostics
       console.error("[BOOK MOAR CRITICAL] All email delivery providers failed", deliveryAttempts);
+      if (payload.application_type === "founding_member") {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "We could not deliver your application right now. No payment has been collected. Please call or text (919) 351-9505 or email hello@bookmoar.com directly.",
+            intake_id: intakeId,
+            email_sent: false,
+            delivery_provider: null,
+            delivery_attempts: deliveryAttempts,
+          },
+          { status: 502 }
+        );
+      }
       return NextResponse.json(
         {
           success: true, // The intake was parsed and saved in log

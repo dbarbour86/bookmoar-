@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Inter, Bebas_Neue, Permanent_Marker, JetBrains_Mono } from "next/font/google";
+import { Inter, Bebas_Neue, Permanent_Marker, JetBrains_Mono, Barlow_Condensed } from "next/font/google";
 import "./globals.css";
 import BookingTrigger from "@/components/BookingTrigger";
 import Script from "next/script";
@@ -29,6 +29,13 @@ const jetbrainsMono = JetBrains_Mono({
   variable: "--font-mono",
   subsets: ["latin"],
   weight: ["400", "500", "600", "700"],
+  display: "swap",
+});
+
+const barlowCondensed = Barlow_Condensed({
+  variable: "--font-barlow",
+  subsets: ["latin"],
+  weight: ["700"],
   display: "swap",
 });
 
@@ -65,7 +72,7 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className={`${inter.variable} ${bebasNeue.variable} ${permanentMarker.variable} ${jetbrainsMono.variable} h-full scroll-smooth antialiased`}
+      className={`${inter.variable} ${bebasNeue.variable} ${permanentMarker.variable} ${jetbrainsMono.variable} ${barlowCondensed.variable} h-full scroll-smooth antialiased`}
     >
       <body
         suppressHydrationWarning
